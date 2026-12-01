@@ -28,8 +28,9 @@
 #include "soc/gpio_sig_map.h"
 
 #include "config.h"
-#include "hub75_dp3364s.h"
+#include "panel_driver.h"
 #include "player.h"
+#include "imu.h"
 #include "rtc.h"
 #include "screens.h"
 #include "secrets.h"
@@ -60,7 +61,45 @@ struct Settings {
   int panels = PANELS;    // 128x64 modules in the chain; applied on reboot
   bool cycle = false;     // walk through every clip on the card
   int cycle_s = 5;        // seconds per clip while cycling
+  // Orientation. 1 = always 0 degrees, 2 = always 180. The two automatic modes
+  // differ only in how they are calibrated at the moment they are chosen: 0
+  // means the panel is upright right now, 3 means it is upside down right now.
+  // Afterwards both just follow gravity. up_axis/up_sign hold that reference.
+  int rot_mode = 1;
+  int up_axis = 1;        // 0 = X, 1 = Y
+  int up_sign = 1;
+#if defined(DRIVER_ICN1065)
+  // ICN1065 panel: HUB75 clocks per scan line, gray bits per LED word, CLK in
+  // MHz. The shorter the line period the brighter the panel, down to where the
+  // driver IC stops finishing a line. Changed on the settings page; the
+  // defaults and the reason are in config.h.
+  int p2_row = P2_ROW_CLKS;
+  int p2_bits = P2_GRAY_BITS;
+  int p2_clk = P2_CLK_MHZ;
+#endif
 };
+
+#if defined(DRIVER_ICN1065)
+// What the settings page offers for the ICN1065 panel.
+constexpr int kP2Rows[] = {160, 128, 96, 80, 72, 64, 60, 56, 52, 48, 44, 40, 36, 32};
+constexpr int kP2Bits[] = {12, 13};
+constexpr int kP2Clk[] = {4, 5, 6, 8, 10, 12, 16, 20};
+
+template <size_t N>
+bool one_of(const int (&values)[N], int v) {
+  for (const int x : values)
+    if (x == v) return true;
+  return false;
+}
+
+template <size_t N>
+String options(const int (&values)[N], int selected) {
+  String s;
+  for (const int x : values)
+    s += String("<option value=") + x + (x == selected ? " selected" : "") + ">" + x + "</option>";
+  return s;
+}
+#endif
 
 // REG08 holds the LED current in its low 6 bits (0..63 = 0..100 %); the top two
 // bits are mode flags captured from the working Raspberry Pi setup, so they are
@@ -68,7 +107,7 @@ struct Settings {
 // field back to a low value, which is why 210 looks dimmer than 191.
 constexpr uint8_t GAIN_MASK = 0x3F;
 
-static int gain_to_pct(int reg) { return ((reg & GAIN_MASK) * 100 + GAIN_MASK / 2) / GAIN_MASK; }
+[[maybe_unused]] static int gain_to_pct(int reg) { return ((reg & GAIN_MASK) * 100 + GAIN_MASK / 2) / GAIN_MASK; }
 
 static uint8_t pct_to_gain(int pct, int reg) {
   const int v = (pct * GAIN_MASK + 50) / 100;
@@ -91,6 +130,17 @@ static void load_settings() {
   S.panels = constrain(prefs.getInt("panels", PANELS), 1, 8);
   S.cycle = prefs.getBool("cycle", false);
   S.cycle_s = constrain(prefs.getInt("cycle_s", 5), 1, 600);
+  S.rot_mode = constrain(prefs.getInt("rot_mode", 1), 0, 3);
+  S.up_axis = constrain(prefs.getInt("up_axis", 1), 0, 1);
+  S.up_sign = prefs.getInt("up_sign", 1) >= 0 ? 1 : -1;
+#if defined(DRIVER_ICN1065)
+  S.p2_row = prefs.getInt("p2_row", P2_ROW_CLKS);
+  S.p2_bits = prefs.getInt("p2_bits", P2_GRAY_BITS);
+  S.p2_clk = prefs.getInt("p2_clk", P2_CLK_MHZ);
+  if (!one_of(kP2Rows, S.p2_row)) S.p2_row = P2_ROW_CLKS;
+  if (!one_of(kP2Bits, S.p2_bits)) S.p2_bits = P2_GRAY_BITS;
+  if (!one_of(kP2Clk, S.p2_clk)) S.p2_clk = P2_CLK_MHZ;
+#endif
   prefs.end();
 }
 
@@ -107,21 +157,87 @@ static void save_settings() {
   prefs.putInt("panels", S.panels);
   prefs.putBool("cycle", S.cycle);
   prefs.putInt("cycle_s", S.cycle_s);
+  prefs.putInt("rot_mode", S.rot_mode);
+  prefs.putInt("up_axis", S.up_axis);
+  prefs.putInt("up_sign", S.up_sign);
+#if defined(DRIVER_ICN1065)
+  prefs.putInt("p2_row", S.p2_row);
+  prefs.putInt("p2_bits", S.p2_bits);
+  prefs.putInt("p2_clk", S.p2_clk);
+#endif
   prefs.end();
 }
 
 // ---------------------------------------------------------------- state
-static Dp3364sDisplay display;
+static PanelDriver display;
 static Player player;
 static Rtc rtc;
+static Imu imu;
+// Current picture orientation, applied without a reboot. DISPLAY_ROTATE_180 is
+// only the value it starts at.
+static bool g_flip = DISPLAY_ROTATE_180;
 static volatile bool g_ntp_fresh = false;  // set by the SNTP callback, handled in loop()
 static String g_shown;  // what the panel is showing, so it is redrawn only on change
+static uint32_t g_last_draw_joining = 0;
 static GFXcanvas16 *canvas = nullptr;
 static WebServer server(80);
 static DNSServer dns;
 static bool display_ok = false;
 static const Hub75Pins kPins = {PIN_R1, PIN_G1, PIN_B1, PIN_R2, PIN_G2, PIN_B2, PIN_A,
                                 PIN_B,  PIN_C,  PIN_D,  PIN_E,  PIN_LAT, PIN_OE, PIN_CLK};
+
+#if defined(DRIVER_ICN1065)
+// Line period, gray depth and CLK of the ICN1065 panel, at once. false, and
+// the output stays as it was, when the driver rejects the combination.
+static bool apply_p2_timing(int row, int bits, int clk_mhz) {
+  if (!display.applyTiming(row, bits, static_cast<uint32_t>(clk_mhz) * 1000000u)) return false;
+  Serial.printf("[p2] %d clocks per line, gray %d bit, CLK %d MHz, %u frames/s\n", row, bits, clk_mhz,
+                (unsigned)display.frameRate());
+  g_shown = "";  // the picture goes through the new gray table
+  return true;
+}
+
+static uint32_t g_output_stops = 0;       // since boot: the output stopped and was restarted
+static uint32_t g_stop_spell = 0;         // stops in the current spell
+static uint32_t g_stop_spell_start = 0;   // millis() when the spell began
+static String g_stop_info;                // registers of the output at the last stop
+
+template <size_t N>
+constexpr size_t count_of(const int (&)[N]) {
+  return N;
+}
+
+// The output stopped and the driver restarted it. If that keeps happening,
+// the CLK is more than the PSRAM carries while frames are rewritten: it goes
+// down a step, which is saved, and the panel settles by itself instead of
+// the device rebooting over and over.
+static void output_stopped() {
+  const uint32_t now = millis();
+  g_stop_info = display.lastStopInfo();
+  ++g_output_stops;
+  if (now - g_stop_spell_start > 30000) {  // a new spell
+    g_stop_spell_start = now;
+    g_stop_spell = 0;
+  }
+  ++g_stop_spell;
+  Serial.printf("[p2] the output stopped and was restarted, %u in this spell: %s\n", (unsigned)g_stop_spell,
+                g_stop_info.c_str());
+  if (g_stop_spell < 3) return;
+  g_stop_spell = 0;
+  for (size_t i = count_of(kP2Clk); i-- > 0;)  // the next CLK down
+    if (kP2Clk[i] < S.p2_clk) {
+      Serial.printf("[p2] CLK %d MHz does not hold, going down to %d MHz\n", S.p2_clk, kP2Clk[i]);
+      if (apply_p2_timing(S.p2_row, S.p2_bits, kP2Clk[i])) {
+        S.p2_clk = kP2Clk[i];
+        save_settings();
+        return;
+      }
+    }
+  Serial.println("display output keeps stopping at the lowest CLK, rebooting");
+  delay(100);
+  ESP.restart();
+}
+#endif
 
 // Wi-Fi
 static String g_ap_ssid;
@@ -134,6 +250,16 @@ static std::vector<String> g_scan;      // network names from the last scan
 static bool g_scanned = false;
 
 static bool wifi_connected() { return WiFi.status() == WL_CONNECTED; }
+
+// Turning the picture over costs nothing: the canvas draws rotated and the
+// video copy mirrors as it goes, so no reboot is needed.
+static void set_flip(bool flip) {
+  if (flip == g_flip) return;
+  g_flip = flip;
+  if (canvas) canvas->setRotation(flip ? 2 : 0);
+  g_shown = "";
+  Serial.printf("[imu] picture %s\n", flip ? "turned over" : "as built");
+}
 
 // Current time, read from the RTC when it has one. The system clock is the
 // fallback: it is right while NTP has run this session, but it does not
@@ -323,18 +449,34 @@ static void handle_root() {
 
   h += "<div class=c><h2>Экран</h2><form method=post action=/settings>";
   h += "<label>Яркость, % (гамма)</label><input name=bright type=number min=5 max=100 value=" + String(S.brightness) + ">";
+#if defined(DRIVER_ICN1065)
+  h += String("<label>Панель P2: тактов на строку</label><select name=p2_row>") + options(kP2Rows, S.p2_row) + "</select>";
+  h += String("<label>Панель P2: бит на светодиод</label><select name=p2_bits>") + options(kP2Bits, S.p2_bits) + "</select>";
+  h += String("<label>Панель P2: такт, МГц</label><select name=p2_clk>") + options(kP2Clk, S.p2_clk) + "</select>";
+  h += "<p style='color:#888'>Яркость панели P2 растёт при короткой строке: драйвер светит строку ограниченное "
+       "время, остальное время периода она темнее. Слишком короткая строка искажает тени. Применяется сразу.</p>";
+#endif
+#if !defined(DRIVER_ICN1065)  // the ICN1065 panel has one module and its current set in registers
   h += "<label>Ток светодиодов, % (REG08, младшие 6 бит; 100 % = 63, значение по умолчанию)</label>"
        "<input name=gain_pct type=number min=0 max=100 value=" + String(gain_to_pct(S.gain)) + ">";
   h += String("<label>Усиление тока ×1,5 (REG0B бит 5)</label><select name=boost><option value=0") + (S.boost ? "" : " selected") +
        ">выключено</option><option value=1" + (S.boost ? " selected" : "") + ">включено: ярче на 50%, больше нагрев и ток</option></select>";
   h += "<label>Модулей 128×64 в цепочке (применяется после перезагрузки)</label>"
        "<input name=panels type=number min=1 max=8 value=" + String(S.panels) + ">";
+#endif
+  h += String("<label>Ориентация картинки</label><select name=rot_mode>") +
+       "<option value=1" + (S.rot_mode == 1 ? " selected" : "") + ">0°</option>"
+       "<option value=2" + (S.rot_mode == 2 ? " selected" : "") + ">180°</option>"
+       "<option value=0" + (S.rot_mode == 0 ? " selected" : "") + ">Автоматически</option>"
+       "<option value=3" + (S.rot_mode == 3 ? " selected" : "") + ">Автоматически вверх ногами</option>"
+       "</select>";
   h += "<button>Сохранить</button></form></div>";
   h += "<div class=c><h2>Сервис</h2>"
        "<a class=b href=/>Ролики и плеер</a>"
        "<a class=b href=/update>Обновить прошивку</a>"
        "<a class='b s' href=/pintest>Проверка линий HUB75</a>"
-       "<a class='b s' href=/status.json>status.json</a></div>";
+       "<a class='b s' href=/status.json>status.json</a>"
+       "<a class='b s' href=/reboot onclick=\"return confirm('Перезагрузить плеер?')\">Перезагрузить</a></div>";
   server.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -371,9 +513,49 @@ static void handle_scan() {
 static void handle_settings() {
   const int was_panels = S.panels;
   if (server.hasArg("panels")) S.panels = constrain(server.arg("panels").toInt(), 1, 8);
+  const int was_rot = S.rot_mode;
+  if (server.hasArg("rot_mode")) S.rot_mode = constrain(server.arg("rot_mode").toInt(), 0, 3);
+  const bool auto_now = S.rot_mode == 0 || S.rot_mode == 3;
+  const bool auto_was = was_rot == 0 || was_rot == 3;
+  if (auto_now && (!auto_was || S.rot_mode != was_rot)) {
+    // Choosing an automatic mode is the calibration: it says how the panel is
+    // standing at this moment, and that becomes the reference gravity points
+    // at. No separate button needed.
+    const bool upside_down = S.rot_mode == 3;
+    // The choice itself is a statement about the panel, so honour it at once
+    // instead of waiting for gravity to be convincing. A panel lying flat on a
+    // table cannot be judged by the accelerometer at all.
+    set_flip(upside_down);
+    float a[3];
+    if (imu.ok() && imu.read(&a[0], &a[1], &a[2])) {
+      const int axis = fabsf(a[0]) >= fabsf(a[1]) ? 0 : 1;
+      if (fabsf(a[axis]) >= 0.35f) {
+        const int sign = a[axis] >= 0 ? 1 : -1;
+        S.up_axis = axis;
+        S.up_sign = upside_down ? -sign : sign;
+        Serial.printf("[imu] reference taken: axis %c, sign %d, panel is %s now\n", axis ? 'Y' : 'X',
+                      S.up_sign, upside_down ? "upside down" : "upright");
+      } else {
+        Serial.println("[imu] panel is lying flat, reference kept from before");
+      }
+    }
+  }
   if (server.hasArg("bright")) S.brightness = constrain(server.arg("bright").toInt(), 5, 100);
   if (server.hasArg("gain_pct")) S.gain = pct_to_gain(constrain(server.arg("gain_pct").toInt(), 0, 100), S.gain);
   if (server.hasArg("boost")) S.boost = server.arg("boost") == "1";
+#if defined(DRIVER_ICN1065)
+  // the panel timing goes to the driver first: a combination it rejects is
+  // neither shown nor kept
+  const int p2_row = server.arg("p2_row").toInt();
+  const int p2_bits = server.arg("p2_bits").toInt();
+  const int p2_clk = server.arg("p2_clk").toInt();
+  if ((p2_row != S.p2_row || p2_bits != S.p2_bits || p2_clk != S.p2_clk) && one_of(kP2Rows, p2_row) &&
+      one_of(kP2Bits, p2_bits) && one_of(kP2Clk, p2_clk) && apply_p2_timing(p2_row, p2_bits, p2_clk)) {
+    S.p2_row = p2_row;
+    S.p2_bits = p2_bits;
+    S.p2_clk = p2_clk;
+  }
+#endif
   save_settings();
   display.setBrightness(S.brightness);
   display.setCurrentGain(static_cast<uint8_t>(S.gain));
@@ -402,12 +584,32 @@ static void handle_status() {
   d["ap_ssid"] = g_ap_ssid;
   d["frame_rate"] = display.frameRate();
   d["display_ok"] = display_ok;
-  d["hw"] = Dp3364sDisplay::debugState();
+  d["card_ok"] = player.ok();
+  d["card_total_mb"] = player.card_total() / (1024ull * 1024ull);
+  d["card_free_mb"] = player.card_free() / (1024ull * 1024ull);
+#if defined(DRIVER_ICN1065)
+  d["p2_row_clks"] = S.p2_row;
+  d["p2_gray_bits"] = S.p2_bits;
+  d["p2_clk_mhz"] = S.p2_clk;
+  d["output_stops"] = g_output_stops;
+  d["last_stop"] = g_stop_info;
+#endif
+  d["hw"] = PanelDriver::debugState();
   d["output_restarts"] = display.restarts();
   d["psram_free"] = ESP.getFreePsram();
   d["uptime_s"] = millis() / 1000;
   d["reset_reason"] = static_cast<int>(esp_reset_reason());
   d["rtc"] = !rtc.ok() ? "missing" : rtc.lost_power() ? "unset" : "ok";
+  d["imu"] = imu.ok() ? "ok" : "missing";
+  d["who_am_i"] = imu.who_am_i();
+  d["flipped"] = g_flip;
+  d["rot_mode"] = S.rot_mode;
+  float ax, ay, az;
+  if (imu.ok() && imu.read(&ax, &ay, &az)) {
+    d["ax"] = roundf(ax * 100) / 100;
+    d["ay"] = roundf(ay * 100) / 100;
+    d["az"] = roundf(az * 100) / 100;
+  }
   struct tm tnow;
   if (time_valid(&tnow)) {
     char buf[24];
@@ -830,9 +1032,10 @@ static File g_upload;
 static String g_upload_msg;
 static String g_upload_name;   // set once a clip has landed, so it can start at once
 
-static String human_size(uint32_t b) {
+static String human_size(uint64_t b) {
   char t[24];
-  if (b >= 1024u * 1024u) snprintf(t, sizeof(t), "%.1f МБ", b / 1048576.0);
+  if (b >= 1024ull * 1024ull * 1024ull) snprintf(t, sizeof(t), "%.1f ГБ", b / 1073741824.0);
+  else if (b >= 1024u * 1024u) snprintf(t, sizeof(t), "%.1f МБ", b / 1048576.0);
   else snprintf(t, sizeof(t), "%.1f КБ", b / 1024.0);
   return String(t);
 }
@@ -840,6 +1043,14 @@ static String human_size(uint32_t b) {
 // /thumb?f=NAME: the first frame of a clip at half resolution, raw RGB565.
 // Streamed a row at a time, so a 384x64 clip needs a 2 KB buffer and not a
 // whole frame, and the browser gets 12 KB instead of 48.
+static void handle_reboot() {
+  server.send(200, "text/html; charset=utf-8",
+              "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content='8;url=/'>"
+              "<body style='font:15px system-ui;padding:16px'>Перезагружаюсь…");
+  delay(300);
+  ESP.restart();
+}
+
 static void handle_thumb() {
   const String f = server.arg("f");
   if (!player.ok() || f.isEmpty() || f.indexOf('/') >= 0) {
@@ -888,8 +1099,15 @@ static void handle_files() {
          "</p><a class=b href='/?remount=1'>Подключить заново</a></div>";
   } else {
     h += "<div class=c><h2>Сейчас</h2><table>";
-    h += "<tr><td>Карта</td><td>" + String((unsigned long)player.card_mb()) + " МБ</td></tr>";
+    // card space as the file system reports it, so it changes with every clip
+    const uint64_t card_total = player.card_total();
+    const int card_free_pct = card_total ? static_cast<int>(player.card_free() * 100 / card_total) : 0;
+    h += "<tr><td>Карта</td><td>" + human_size(card_total) + "</td></tr>";
+    h += "<tr><td>Свободно на карте</td><td>" + human_size(player.card_free()) + " из " + human_size(card_total) +
+         " (" + String(card_free_pct) + "%)</td></tr>";
+#if !defined(DRIVER_ICN1065)
     h += "<tr><td>Модулей</td><td>" + String(S.panels) + "</td></tr>";
+#endif
     h += "<tr><td>Панель</td><td>" + String(display.width()) + "×" + String(display.height()) + "</td></tr>";
     h += "<tr><td>На экране</td><td>" +
          (player.playing() ? html_escape(player.current()) + ", кадр " + String(player.frame_index() + 1) +
@@ -901,6 +1119,17 @@ static void handle_files() {
          "</td></tr></table>";
     if (player.playing()) h += "<a class='b s' href=/stop>Показать часы</a>";
     h += "</div>";
+
+    h += "<div class=c><h2>Воспроизведение</h2><form method=post action=/speed>";
+    h += "<label>Скорость, мс на кадр</label><input name=ms type=number min=10 max=2000 value=" +
+         String(S.frame_ms) + ">";
+    h += String("<label><input type=checkbox name=autoplay value=1 style='width:auto'") +
+         (S.autoplay ? " checked" : "") + "> Включать ролик автоматически после заставки</label>";
+    h += String("<label><input type=checkbox name=cycle value=1 style='width:auto'") +
+         (S.cycle ? " checked" : "") + "> Крутить все ролики по кругу</label>";
+    h += "<label>Секунд на ролик</label><input name=cycle_s type=number min=1 max=600 value=" +
+         String(S.cycle_s) + ">";
+    h += "<button>Сохранить</button></form></div>";
 
     h += "<div class=c><h2>Ролики</h2>";
     const std::vector<VideoFile> files = player.list();
@@ -921,17 +1150,6 @@ static void handle_files() {
       }
     }
     h += "</div>";
-
-    h += "<div class=c><h2>Воспроизведение</h2><form method=post action=/speed>";
-    h += "<label>Скорость, мс на кадр</label><input name=ms type=number min=10 max=2000 value=" +
-         String(S.frame_ms) + ">";
-    h += String("<label><input type=checkbox name=autoplay value=1 style='width:auto'") +
-         (S.autoplay ? " checked" : "") + "> Включать ролик автоматически после заставки</label>";
-    h += String("<label><input type=checkbox name=cycle value=1 style='width:auto'") +
-         (S.cycle ? " checked" : "") + "> Крутить все ролики по кругу</label>";
-    h += "<label>Секунд на ролик</label><input name=cycle_s type=number min=1 max=600 value=" +
-         String(S.cycle_s) + ">";
-    h += "<button>Сохранить</button></form></div>";
 
     h += F("<div class=c><h2>Из GIF — с предпросмотром</h2>"
            "<p style='color:#888'>Любая гифка: браузер вырежет полосу под экран и переведёт в RGB565. "
@@ -961,7 +1179,8 @@ static void handle_files() {
   h += "<div class=c><h2>Сервис</h2>"
        "<a class=b href=/setup>Настройки</a>"
        "<a class='b s' href=/update>Обновить прошивку</a>"
-       "<a class='b s' href=/status.json>status.json</a></div>";
+       "<a class='b s' href=/status.json>status.json</a>"
+       "<a class='b s' href=/reboot onclick=\"return confirm('Перезагрузить плеер?')\">Перезагрузить</a></div>";
   server.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -1140,19 +1359,33 @@ void setup() {
   display.setCurrentGain(static_cast<uint8_t>(S.gain));
   display.setCurrentBoost(S.boost);
   display.setBrightness(S.brightness);
+#if defined(DRIVER_ICN1065)
+  apply_p2_timing(S.p2_row, S.p2_bits, S.p2_clk);  // what the settings page settled on
+#endif
   Serial.printf("display: %dx%d, %u frames/s\n", display.width(), display.height(), display.frameRate());
 
   canvas = new GFXcanvas16(display.width(), display.height());
-#if DISPLAY_ROTATE_180
-  canvas->setRotation(2);
-#endif
+  canvas->setRotation(g_flip ? 2 : 0);
   screens_begin(*canvas);
 
   if (player.begin()) {
     Serial.printf("[sd] card %llu MB\n", player.card_mb());
-    if (S.autoplay && S.cycle) cycle_reload();
-    else if (S.autoplay && !S.video.isEmpty() && !player.play(S.video, S.frame_ms))
-      Serial.printf("[sd] cannot start '%s': %s\n", S.video.c_str(), player.error());
+    if (S.autoplay && S.cycle) {
+      cycle_reload();
+    } else if (S.autoplay) {
+      // Autonomy: a clip that was deleted or renamed must not leave the panel
+      // empty, so fall back to the first one on the card.
+      bool started = !S.video.isEmpty() && player.play(S.video, S.frame_ms);
+      if (!started) {
+        if (!S.video.isEmpty())
+          Serial.printf("[sd] cannot start '%s': %s\n", S.video.c_str(), player.error());
+        const std::vector<VideoFile> files = player.list();
+        if (!files.empty() && player.play(files[0].name, S.frame_ms)) {
+          S.video = files[0].name;
+          Serial.printf("[sd] playing '%s' instead\n", S.video.c_str());
+        }
+      }
+    }
   } else {
     Serial.printf("[sd] %s\n", player.error());
   }
@@ -1172,6 +1405,11 @@ void setup() {
   } else {
     Serial.println("[rtc] not found on the I2C bus");
   }
+
+  if (imu.begin())
+    Serial.printf("[imu] QMI8658 at 0x%02X\n", imu.address());
+  else
+    Serial.printf("[imu] not found (who_am_i read back 0x%02X)\n", imu.who_am_i());
 
   sntp_set_time_sync_notification_cb([](struct timeval *) { g_ntp_fresh = true; });
   sntp_set_sync_interval(NTP_SYNC_INTERVAL_S * 1000UL);
@@ -1197,6 +1435,7 @@ void setup() {
   server.on("/delete", HTTP_GET, handle_delete);
   server.on("/speed", HTTP_POST, handle_speed);
   server.on("/thumb", HTTP_GET, handle_thumb);
+  server.on("/reboot", HTTP_GET, handle_reboot);
   server.on("/upload", HTTP_POST, handle_upload_done, handle_upload_data);
   server.onNotFound(handle_not_found);
   server.begin();
@@ -1217,15 +1456,59 @@ void loop() {
                   WiFi.localIP().toString().c_str(), g_ap_on);
   }
 
+  // The output can stop by itself: rarely after a cold power-up, and steadily
+  // at a CLK the PSRAM DMA cannot carry while a frame is rewritten.
   static uint32_t last_check = 0;
-  if (display_ok && !g_pintest && millis() - last_check > 2000) {
+  if (display_ok && !g_pintest && millis() - last_check > 250) {
     last_check = millis();
     if (!display.ensureRunning()) {
+#if defined(DRIVER_ICN1065)
+      output_stopped();
+#else
       // after a cold power-up the output stops by itself and a restart of the
       // output alone leaves the panels dark; a software reboot fixes it
       Serial.println("display output had stopped, rebooting");
       delay(100);
       ESP.restart();
+#endif
+    }
+  }
+
+  // Orientation. Only two of them make sense for a 384x64 strip, so this is a
+  // single question: does gravity point the way it did when the panel was
+  // calibrated? A margin of 0.35 g and a second of agreement keep it from
+  // flapping when the panel is nudged or carried.
+  static uint32_t last_imu = 0;
+  static uint32_t flip_since = 0;
+  static bool flip_want = false;
+  if (S.rot_mode == 1 || S.rot_mode == 2) {
+    set_flip(S.rot_mode == 2);
+  } else if (imu.ok() && millis() - last_imu > 200) {
+    last_imu = millis();
+    float a[3];
+    if (imu.read(&a[0], &a[1], &a[2])) {
+      const float v = a[S.up_axis] * S.up_sign;  // > 0 means the calibrated way up
+      if (fabsf(v) > 0.35f) {
+        const bool want = v < 0;
+        if (want != flip_want) {
+          flip_want = want;
+          flip_since = millis();
+        } else if (want != g_flip && millis() - flip_since > 1000) {
+          set_flip(want);
+        }
+      }
+    }
+  }
+
+  // A card put in after power-up should just start working, so keep trying to
+  // mount it while there is none.
+  static uint32_t last_mount_try = 0;
+  if (!player.ok() && millis() - last_mount_try > 10000) {
+    last_mount_try = millis();
+    if (player.begin()) {
+      Serial.printf("[sd] card %llu MB, mounted late\n", player.card_mb());
+      if (S.autoplay && S.cycle) cycle_reload();
+      else if (S.autoplay && !S.video.isEmpty()) player.play(S.video, S.frame_ms);
     }
   }
 
@@ -1256,35 +1539,79 @@ void loop() {
   was_connected = connected_now;
   if (millis() < ip_until) { delay(5); return; }
 
-  // For the first SPLASH_MS after boot the panel shows the connection screen,
-  // so a player with no network still says what it is doing and where to reach
-  // it. After that: the clip if one is playing, otherwise the clock.
-  const bool splash = millis() < SPLASH_MS;
+  // Start-up sequence on the panel: the name, then - while there is no network
+  // yet - either the network being joined or how to reach the setup access
+  // point. It ends as soon as the outcome is known, and SPLASH_MS caps it in
+  // any case, so the player is never held back for long.
+  //   boot -> joining -> (ip screen, handled above) -> run
+  //   boot -> joining -> ap -> run
+  static enum { ST_BOOT, ST_JOINING, ST_AP, ST_RUN } g_start = ST_BOOT;
+  static uint32_t g_start_until = 0;
+  const uint32_t now_ms = millis();
+
+  if (g_start != ST_RUN && (now_ms > SPLASH_MS || g_pintest || !canvas)) g_start = ST_RUN;
+
+  if (g_start == ST_BOOT) {
+    if (!g_start_until) {
+      g_start_until = now_ms + BOOT_SCREEN_MS;
+      screens_draw_boot(*canvas, S.panels);
+      display.show(canvas->getBuffer());
+    } else if (now_ms >= g_start_until) {
+      // nothing to wait for when no network is even configured
+      g_start = (connected_now || S.wifi_ssid.isEmpty()) ? ST_RUN : ST_JOINING;
+      g_start_until = 0;
+      g_shown = "";
+    }
+  } else if (g_start == ST_JOINING) {
+    if (connected_now) {
+      g_start = ST_RUN;  // the address screen above has already taken over
+      g_shown = "";
+    } else if (g_ap_on) {
+      g_start = ST_AP;
+      g_start_until = now_ms + AP_SCREEN_MS;
+      screens_draw_ap(*canvas, g_ap_ssid.c_str(), WiFi.softAPIP().toString().c_str());
+      display.show(canvas->getBuffer());
+    } else if (now_ms - g_last_draw_joining > 500) {
+      g_last_draw_joining = now_ms;
+      screens_draw_joining(*canvas, S.wifi_ssid.c_str(), static_cast<int>((now_ms - g_offline_since) / 1000));
+      display.show(canvas->getBuffer());
+    }
+  } else if (g_start == ST_AP) {
+    if (now_ms >= g_start_until) {
+      g_start = ST_RUN;
+      g_shown = "";
+    }
+  }
+
+  const bool splash = g_start != ST_RUN;
 
   // round robin: hand the panel to the next clip when this one's time is up
   if (S.cycle && !g_pintest && !splash && millis() >= g_cycle_until) cycle_step();
 
   // a clip takes over the panel; the clock is what runs when nothing plays
   if (!g_pintest && !splash && player.playing()) {
-    if (player.next_frame(canvas->getBuffer(), display.width(), display.height(), DISPLAY_ROTATE_180))
+    if (player.next_frame(canvas->getBuffer(), display.width(), display.height(), g_flip))
       display.show(canvas->getBuffer());
     delay(1);
     return;
   }
 
-  // redraw the screen when anything on it changes (checked twice a second)
+  // Redraw the screen when anything on it changes (checked twice a second).
+  // Skipped while the start-up sequence owns the panel, otherwise the two would
+  // draw over each other twice a second and the panel would flicker between them.
   static uint32_t last_draw_check = 0;
-  if (!g_pintest && millis() - last_draw_check > 500) {
+  if (!g_pintest && !splash && millis() - last_draw_check > 500) {
     last_draw_check = millis();
     struct tm t;
     char key[200];
-    if (!splash && time_valid(&t)) {
+    if (time_valid(&t)) {
       // the colon blinks: half-second resolution is enough for the key
       const bool colon = (millis() / 500) % 2 == 0;
-      snprintf(key, sizeof(key), "clock|%02d:%02d|%d|%d", t.tm_hour, t.tm_min, t.tm_mday, colon);
+      const bool online = wifi_connected();
+      snprintf(key, sizeof(key), "clock|%02d:%02d|%d|%d|%d", t.tm_hour, t.tm_min, t.tm_mday, colon, online);
       if (g_shown != key) {
         g_shown = key;
-        screens_draw_clock(*canvas, t, colon);
+        screens_draw_clock(*canvas, t, colon, online);
         display.show(canvas->getBuffer());
       }
     } else {

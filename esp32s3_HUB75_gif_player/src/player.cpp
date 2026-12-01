@@ -3,6 +3,7 @@
 #include <FS.h>
 #include <SD_MMC.h>
 
+#include "clip_size.h"
 #include "config.h"
 
 namespace {
@@ -16,21 +17,10 @@ bool is_video(const String &name) { return name.endsWith(".bin") || name.endsWit
 void video_dimensions(const String &name, int *w, int *h) {
   *w = VIDEO_W;
   *h = VIDEO_H;
-  // "<anything>_<W>x<H>_<anything>.bin": find the digits around the 'x'
-  for (int i = 1; i < static_cast<int>(name.length()) - 1; ++i) {
-    if (name[i] != 'x' && name[i] != 'X') continue;
-    int a = i - 1, b = i + 1;
-    while (a >= 0 && isdigit(name[a])) --a;
-    while (b < static_cast<int>(name.length()) && isdigit(name[b])) ++b;
-    if (a == i - 1 || b == i + 1) continue;  // digits on both sides required
-    const int pw = name.substring(a + 1, i).toInt();
-    const int ph = name.substring(i + 1, b).toInt();
-    if (pw > 0 && ph > 0 && static_cast<size_t>(pw) * ph * 2 <= kMaxFrameBytes) {
-      *w = pw;
-      *h = ph;
-      return;
-    }
-  }
+  // the "<W>x<H>_rgb565" the web page appends, else the first "<W>x<H>" in the
+  // name; a GIF's own size in front of the appended one must not win
+  clip::size_from_suffix(name.c_str(), kMaxFrameBytes, w, h) ||
+      clip::size_first_anywhere(name.c_str(), kMaxFrameBytes, w, h);
 }
 
 bool Player::begin() {
@@ -59,6 +49,14 @@ bool Player::begin() {
   sd_ok_ = true;
   err_ = "";
   return true;
+}
+
+uint64_t Player::card_total() const { return sd_ok_ ? SD_MMC.totalBytes() : 0; }
+
+uint64_t Player::card_free() const {
+  if (!sd_ok_) return 0;
+  const uint64_t total = SD_MMC.totalBytes(), used = SD_MMC.usedBytes();
+  return used < total ? total - used : 0;
 }
 
 std::vector<VideoFile> Player::list() {
@@ -137,9 +135,14 @@ bool Player::next_frame(uint16_t *dst, int dst_w, int dst_h, bool rotate180) {
 
   const size_t frame_bytes = static_cast<size_t>(vw_) * vh_ * 2;
   File *f = static_cast<File *>(file_);
-  if (!f->seek(static_cast<size_t>(frame_) * frame_bytes)) return false;
-  if (f->read(reinterpret_cast<uint8_t *>(frame_buf_), frame_bytes) != static_cast<int>(frame_bytes))
+  // A card pulled mid-playback must not leave the panel frozen on the last
+  // frame: end the clip and let whatever comes next take over.
+  if (!f->seek(static_cast<size_t>(frame_) * frame_bytes) ||
+      f->read(reinterpret_cast<uint8_t *>(frame_buf_), frame_bytes) != static_cast<int>(frame_bytes)) {
+    err_ = "read failed, card removed?";
+    stop();
     return false;
+  }
   frame_ = (frame_ + 1) % frames_;
 
   // Centre the frame on the panel: a 384 px video on one panel shows its

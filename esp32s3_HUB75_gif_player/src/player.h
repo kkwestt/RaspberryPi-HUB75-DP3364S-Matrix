@@ -17,8 +17,9 @@ struct VideoFile {
   int h = 0;
 };
 
-// Frame size of a clip, read from its file name; falls back to VIDEO_W/VIDEO_H
-// when the name carries no "<W>x<H>" part.
+// Frame size of a clip, read from its file name: the "<W>x<H>_rgb565" the web
+// page appends, else the first "<W>x<H>" in the name (see clip_size.h). Falls
+// back to VIDEO_W/VIDEO_H when there is none.
 void video_dimensions(const String &name, int *w, int *h);
 
 class Player {
@@ -28,6 +29,9 @@ class Player {
   bool ok() const { return sd_ok_; }
   const char *error() const { return err_; }
   uint64_t card_mb() const { return card_mb_; }
+  // File system space on the mounted card, in bytes; 0 without a card.
+  uint64_t card_total() const;
+  uint64_t card_free() const;
 
   std::vector<VideoFile> list();
   bool remove(const String &name);

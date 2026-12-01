@@ -20,6 +20,15 @@
 #define STARTUP_DELAY_MS 3000    // wait for panel power before starting the output
 #define FRAMES_PER_INIT 16       // rewrite the driver registers every N frames
 
+// ---- P2 160x80 module (ICN1065 + DP32020), env waveshare_p2 ----
+// The driver IC lights a scan line for a fixed time after its row pulse and
+// is dark until the next one, so a longer row period leaves the panel dimmer
+// (160 clocks: about a third of the brightness). These are the defaults; the
+// settings page changes them at once and keeps the choice.
+#define P2_ROW_CLKS 64     // HUB75 clocks per scan line
+#define P2_GRAY_BITS 13    // gray bits per LED word: 12 or 13, the module's receiver card runs 13
+#define P2_CLK_MHZ 8       // HUB75 CLK
+
 // ---- Waveshare ESP32-S3-RGB-Matrix (ESP32-S3-WROOM-2-N32R16V) ----
 // Pin map from the board schematic; the full table is in README.md.
 // HUB75 goes through two on-board SN74HC245 buffers to the 2x8 connector.
@@ -60,7 +69,12 @@
 #define VIDEO_W 384
 #define VIDEO_H 64
 #define DEFAULT_FRAME_MS 100     // playback speed when the file has no setting
-#define SPLASH_MS 10000          // show the connection screen this long after boot
+// Screens shown after power-up, in order: the name, then either joining a
+// network or how to reach the setup AP, then normal operation. SPLASH_MS caps
+// the whole sequence, so the player always gets the panel eventually.
+#define BOOT_SCREEN_MS 2000      // device name and panel size
+#define AP_SCREEN_MS 4000        // setup access point, shown once when it comes up
+#define SPLASH_MS 20000          // hard cap on the whole start-up sequence
 #define IP_SCREEN_MS 2000        // show the address this long right after joining Wi-Fi
 
 // ---- time ----
